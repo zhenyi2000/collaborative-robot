@@ -5,14 +5,14 @@
 依赖: pip install python-can
 
 用法示例:
-  Linux (SocketCAN + CANable candleLight 固件):
+  Linux (SocketCAN, PCAN-USB 内核自带 peak_usb 驱动):
     python zdt_probe.py scan
     python zdt_probe.py read 1 ver
     python zdt_probe.py enable 1
     python zdt_probe.py move 1 360 --vel 120 --acc 200
     python zdt_probe.py monitor 1 --csv 5.测试/测试记录/单关节-功能验证.csv
-  Windows (CANable 刷 slcan 固件, 串口如 COM6):
-    python zdt_probe.py --bus slcan --channel COM6 --bitrate 1000000 read 1 cpos
+  Windows (PEAK 官方驱动 + PCANBasic.dll):
+    python zdt_probe.py --bus pcan --channel PCAN_USBBUS1 read 1 cpos
 
 注意: 读回数值的解码为初步实现(字节序/缩放因子), 阶段1需与官方上位机对照校准。
 """
@@ -62,6 +62,8 @@ def make_bus(args):
     if args.bus == "socketcan":
         if not args.channel:
             kwargs["channel"] = "can0"
+    elif args.bus == "pcan" and not args.channel:
+        kwargs["channel"] = "PCAN_USBBUS1"  # PCAN-USB 默认通道
     return can.interface.Bus(args.bus, **kwargs)
 
 
@@ -222,8 +224,8 @@ def cmd_monitor(args, bus):
 
 def main():
     ap = argparse.ArgumentParser(description="ZDT_X42_V2 CAN 调测工具")
-    ap.add_argument("--bus", default="socketcan", help="python-can 总线类型: socketcan / slcan / pcan ...")
-    ap.add_argument("--channel", default=None, help="通道: socketcan 默认 can0; Windows slcan 填 COM6 之类")
+    ap.add_argument("--bus", default="socketcan", help="python-can 总线类型: socketcan(默认) / pcan(Windows PCAN-USB)")
+    ap.add_argument("--channel", default=None, help="通道: socketcan 默认 can0; pcan 默认 PCAN_USBBUS1")
     ap.add_argument("--bitrate", type=int, default=1000000, help="CAN 波特率, 默认 1Mbps")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -305,7 +307,7 @@ def main():
     except Exception as e:
         print(f"打开总线失败: {e}")
         print("  Linux: 先 ip link set can0 type can bitrate 1000000 && ip link set up can0")
-        print("  Windows slcan: --bus slcan --channel COM6 --bitrate 1000000")
+        print("  Windows PCAN: --bus pcan --channel PCAN_USBBUS1 (需装 PEAK 驱动 + PCANBasic.dll)")
         sys.exit(1)
     try:
         args.fn(args, bus)

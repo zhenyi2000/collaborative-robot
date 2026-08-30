@@ -1,7 +1,7 @@
 # 六轴协作机器人
 
 6 关节协作机器人：42 闭环步进电机 + 1:30 谐波减速机 + 张大头（ZDT）闭环驱动器，CAN 总线。
-主控：PC/工控机 + CANable（USB-CAN）；软件：自研 C++ 运动库 + Python 上位机（不用 ROS2）。
+主控：PC/工控机 + PCAN（USB-CAN-T01，兼容 PCAN-USB）；软件：自研 C++ 运动库 + Python 上位机（不用 ROS2）。
 
 ## 目录结构
 
