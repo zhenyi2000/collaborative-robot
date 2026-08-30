@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 构建产物
+build/
+dist/
+
+# 日志与临时文件
+*.log
+*.tmp
+*~
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code 本地配置
+.claude/
+
+# 测试/标定产生的中间数据（原始记录请手动 git add -f 入库）
+5.测试/**/*.csv.bak
+
+# 资料目录整体不入库（1.5GB 厂商资料/SDK，磁盘上保留）。
+# 如需版本化个别文件（如关键说明书），用 git add -f <路径> 手动添加
+2.资料/
