@@ -13,8 +13,11 @@
     python zdt_probe.py monitor 1 --csv 5.测试/测试记录/单关节-功能验证.csv
   Windows (PEAK 官方驱动 + PCANBasic.dll):
     python zdt_probe.py --bus pcan --channel PCAN_USBBUS1 read 1 cpos
+    python zdt_probe.py --bus pcan --channel PCAN_USBBUS1 dump --secs 5
 
 注意: 读回数值的解码为初步实现(字节序/缩放因子), 阶段1需与官方上位机对照校准。
+波特率: X42 的 CAN 波特率为 500kbps(官方 STM32F1 例程 board.c 配置), 本工具默认 500k,
+与 PcanView / ZDT CAN 上位机一致。
 """
 import argparse
 import csv
@@ -42,6 +45,27 @@ DECODE = {
     "temp": (1, 1, "℃"),
 }
 
+# PCANBasic TPCANStatus 状态位(仅 pcan 后端有意义; socketcan 后端无 status 方法)
+PCAN_STATUS_BITS = {
+    0x01: "发送缓冲满", 0x02: "接收缓冲溢出",
+    0x04: "总线轻度错误(BUSLIGHT)", 0x08: "总线重度错误(BUSHEAVY)",
+    0x10: "总线关闭(BUSOFF)", 0x20: "检测到总线错误",
+}
+
+
+def bus_status_text(bus):
+    """读总线错误状态并转成可读文本; 不支持时返回空串"""
+    if not hasattr(bus, "status"):
+        return ""
+    try:
+        st = bus.status()
+    except Exception:
+        return ""
+    if not st:
+        return ""
+    bits = [name for mask, name in PCAN_STATUS_BITS.items() if st & mask]
+    return f"总线状态 0x{st:04X}: {', '.join(bits) or '未知状态位'}"
+
 
 def encode_cmd(addr, func, params=b""):
     """按协议分包: ExtId=(addr<<8)|pack, Data=[func]+参数(每帧最多7字节)"""
@@ -58,13 +82,16 @@ def encode_cmd(addr, func, params=b""):
 
 
 def make_bus(args):
-    kwargs = {"channel": args.channel, "bitrate": args.bitrate}
-    if args.bus == "socketcan":
-        if not args.channel:
-            kwargs["channel"] = "can0"
-    elif args.bus == "pcan" and not args.channel:
-        kwargs["channel"] = "PCAN_USBBUS1"  # PCAN-USB 默认通道
-    return can.interface.Bus(args.bus, **kwargs)
+    channel = args.channel
+    if args.bus == "socketcan" and not channel:
+        channel = "can0"
+    elif args.bus == "pcan" and not channel:
+        channel = "PCAN_USBBUS1"  # PCAN-USB 默认通道
+    # 注意: python-can >= 4.2 的 Bus() 签名为 Bus(channel, interface, ...),
+    # 第一个位置参数是 channel, 与旧式 Bus(interface, channel, ...) 不同。
+    # 必须全用关键字传参, 否则会把 bustype 误当 channel 并触发
+    # "Bus() got multiple values for argument 'channel'"。
+    return can.interface.Bus(interface=args.bus, channel=channel, bitrate=args.bitrate)
 
 
 def txrx(bus, addr, func, params=b"", timeout=0.1):
@@ -101,7 +128,9 @@ def fmt_resp(name, raw):
 def cmd_read(args, bus):
     for name in (args.regs or ["ver"]):
         if name in READ_REGS:
-            raw = txrx(bus, args.addr, READ_REGS[name])
+            # 读命令 = [功能码, 0x6B] 两字节, 0x6B 为校验字节
+            # (依据: 2.资料/ZDT CAN通讯指令.xmt 中读命令帧格式)
+            raw = txrx(bus, args.addr, READ_REGS[name], b"\x6B")
             print(f"#{args.addr} {name}(0x{READ_REGS[name]:02X}): {fmt_resp(name, raw)}")
         elif name in CONF_STATE:
             f1, f2 = CONF_STATE[name]
@@ -178,12 +207,46 @@ def cmd_simple(args, bus):
 def cmd_scan(args, bus):
     found = []
     for addr in range(1, 33):
-        raw = txrx(bus, addr, 0x1F, timeout=0.05)
+        raw = txrx(bus, addr, 0x1F, b"\x6B", timeout=0.05)
         if raw:
             found.append((addr, raw))
             print(f"发现电机 #{addr}: {fmt_resp('ver', raw)}")
     if not found:
         print("未发现任何电机。检查: CAN 接线(R/A/H, T/B/L)、终端电阻、ZDT_CAN 模块、P_Serial=CAN1_MAP")
+    s = bus_status_text(bus)
+    if s:
+        print(s)
+
+
+def cmd_dump(args, bus):
+    """裸帧监听: 打印总线上所有帧, 诊断物理层/协议问题用"""
+    print(f"监听 {args.secs}s (Ctrl+C 提前结束) ...")
+    s = bus_status_text(bus)
+    if s:
+        print(s)
+    n, deadline = 0, time.time() + args.secs
+    try:
+        while time.time() < deadline:
+            msg = bus.recv(timeout=0.05)
+            if msg is None:
+                continue
+            n += 1
+            ts = f"{time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d}"
+            if msg.is_error_frame:
+                print(f"[{ts}] <总线错误帧>")
+                continue
+            kind = "EXT" if msg.is_extended_id else "STD"
+            data = " ".join(f"{b:02X}" for b in msg.data) or "(空)"
+            print(f"[{ts}] {kind} ID={msg.arbitration_id:08X} "
+                  f"(addr={msg.arbitration_id >> 8:3d}, pack={msg.arbitration_id & 0xFF:2d}) "
+                  f"DLC={msg.dlc} [{data}]")
+    except KeyboardInterrupt:
+        pass
+    s = bus_status_text(bus)
+    if s:
+        print(s)
+    print(f"共收到 {n} 帧" + ("" if n else
+          " —— 总线上无任何帧, 检查: 驱动器上电 / ZDT_CAN 模块 / P_Serial=CAN1_MAP / 接线 / 终端电阻 / 波特率"))
 
 
 def cmd_monitor(args, bus):
@@ -199,7 +262,7 @@ def cmd_monitor(args, bus):
         while True:
             t = time.strftime("%H:%M:%S")
             for name, label in regs:
-                raw = txrx(bus, args.addr, READ_REGS[name])
+                raw = txrx(bus, args.addr, READ_REGS[name], b"\x6B")
                 if raw is None:
                     print(f"{t} #{args.addr} {name}: 无响应")
                     continue
@@ -226,11 +289,15 @@ def main():
     ap = argparse.ArgumentParser(description="ZDT_X42_V2 CAN 调测工具")
     ap.add_argument("--bus", default="socketcan", help="python-can 总线类型: socketcan(默认) / pcan(Windows PCAN-USB)")
     ap.add_argument("--channel", default=None, help="通道: socketcan 默认 can0; pcan 默认 PCAN_USBBUS1")
-    ap.add_argument("--bitrate", type=int, default=1000000, help="CAN 波特率, 默认 1Mbps")
+    ap.add_argument("--bitrate", type=int, default=500000, help="CAN 波特率, 默认 500kbps(X42 官方例程波特率)")
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("scan", help="扫描总线上 1~32 号电机")
     p.set_defaults(fn=cmd_scan)
+
+    p = sub.add_parser("dump", help="裸帧监听, 诊断总线(物理层/协议)")
+    p.add_argument("--secs", type=float, default=5, help="监听时长 s (默认 5)")
+    p.set_defaults(fn=cmd_dump)
 
     p = sub.add_parser("read", help="读寄存器")
     p.add_argument("addr", type=int, help="电机地址")
@@ -306,7 +373,7 @@ def main():
         bus = make_bus(args)
     except Exception as e:
         print(f"打开总线失败: {e}")
-        print("  Linux: 先 ip link set can0 type can bitrate 1000000 && ip link set up can0")
+        print("  Linux: 先 ip link set can0 type can bitrate 500000 && ip link set up can0")
         print("  Windows PCAN: --bus pcan --channel PCAN_USBBUS1 (需装 PEAK 驱动 + PCANBasic.dll)")
         sys.exit(1)
     try:
