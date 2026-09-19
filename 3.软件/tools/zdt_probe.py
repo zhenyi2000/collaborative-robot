@@ -147,7 +147,7 @@ def fmt_resp(name, raw):
     s = " ".join(f"{b:02X}" for b in raw)
     dec = decode_value(name, raw)
     if dec:
-        return f"{s}  解码: {dec}(初步,待校准)"
+        return f"{s}  解码: {dec}(已按说明书校准)"
     return s
 
 
