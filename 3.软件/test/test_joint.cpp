@@ -475,6 +475,73 @@ static void test_soft_limit_and_neg_dir(void)
     CHECK_EQ(g_a.state, jx::ST_MOVING);
 }
 
+// ---- 相对位移从非零位置出发: 目标 = 当前位置 + 位移 ----
+// 修复台架实测根因: 原实现把位移当绝对目标, 非零起点时到位判定永远对不上
+// -> 30s FAULT_MOVE_TIMEOUT -> 恢复循环重复使能被 E2 拒(FAULT_DENIED)死循环
+static void test_move_relative_nonzero(void)
+{
+    jx::Config c = cfg_default();
+    setup(&c);
+    drive_to_ready(&g_a);
+
+    // 第一段: 从 0 走 +900 -> READY, pos_motor = 90000
+    CHECK_EQ(jx::move(&g_a, 900, 120, 200, 200), jx::OK);
+    jx::poll(&g_a, g_t);
+    mock_push_status(&g_m, 1, 0xFD, 0x02);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_vel(1, 0);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_cpos(1, 90000);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_vel(1, 0);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_cpos(1, 90000);
+    jx::poll(&g_a, g_t);
+    CHECK_EQ(g_a.state, jx::ST_READY);
+    CHECK_EQ(g_a.pos_motor, 90000);
+
+    // 第二段: 从 +90000 走 -900 -> 绝对目标 0, trap dir=1 距离 90000
+    uint8_t tx0 = mock_tx_count(&g_m);
+    CHECK_EQ(jx::move(&g_a, -900, 120, 200, 200), jx::OK);
+    jx::poll(&g_a, g_t);
+    {
+        const uint8_t e0[8] = {0xFD, 0x01, 0x00, 0xC8, 0x00, 0xC8, 0x04, 0xB0};
+        const uint8_t e1[8] = {0xFD, 0x00, 0x01, 0x5F, 0x90, 0x01, 0x00, 0x6B};
+        check_tx(tx0, 0x100, 8, e0);
+        check_tx(tx0 + 1, 0x101, 8, e1);
+    }
+    // 到位判定: 绝对 cpos 回到 0 即 READY
+    mock_push_status(&g_m, 1, 0xFD, 0x02);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_vel(1, 0);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_cpos(1, 0);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_vel(1, 0);
+    jx::poll(&g_a, g_t);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_cpos(1, 0);
+    jx::poll(&g_a, g_t);
+    CHECK_EQ(g_a.state, jx::ST_READY);
+    CHECK_EQ(g_a.pos_motor, 0);
+    CHECK_EQ(g_a.cpos_joint, 0);
+}
+
 // ---- 状态不允许 ----
 static void test_wrong_state(void)
 {
@@ -535,12 +602,13 @@ static void test_clear_fault_recover(void)
     CHECK_EQ(g_a.state, jx::ST_DISABLED);
     CHECK_EQ(g_a.fault, 0);
     CHECK_EQ(mock_rx_count(&g_m), 0);        // 接收缓冲已清
+    CHECK_EQ(mock_tx_count(&g_m), 2);        // clear_fault 多发一帧 best-effort 失能
 
     // 重新使能成功
     CHECK_EQ(jx::enable(&g_a), jx::OK);
     jx::poll(&g_a, 0);
     CHECK_EQ(g_a.state, jx::ST_HOMING);
-    CHECK_EQ(mock_tx_count(&g_m), 2);
+    CHECK_EQ(mock_tx_count(&g_m), 3);
     // 收尾: 完成在途事务, 释放总线(g_bus_owner 为模块级全局)
     mock_push_status(&g_m, 1, 0xF3, 0x02);
     jx::poll(&g_a, 0);
@@ -655,6 +723,7 @@ int main()
     test_move_denied();
     test_move_timeout();
     test_soft_limit_and_neg_dir();
+    test_move_relative_nonzero();
     test_wrong_state();
     test_disable_flow();
     test_clear_fault_recover();

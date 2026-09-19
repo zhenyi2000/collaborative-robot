@@ -73,8 +73,9 @@ struct Axis {
     uint8_t sub;            // 操作子阶段
     uint32_t t_op_start;    // 操作开始时刻(ms)
     uint32_t t_next;        // 下一次轮询读的时刻(节流 100ms)
-    int32_t target_joint;   // 目标(关节侧 0.1°)
-    uint32_t target_motor;  // 目标(电机侧 0.1° 绝对值)
+    int32_t target_joint;   // 目标位移(关节侧 0.1°, 软限位按此判)
+    int32_t target_motor;   // 目标绝对位置(电机侧 0.1°, = 下发时 pos_motor + 位移)
+    int32_t pos_motor;      // 当前绝对位置(电机侧 0.1°, 原始 cpos 无换算舍入)
     uint16_t move_vel;      // RPM
     uint16_t move_acc;      // RPM/s
     uint16_t move_dec;

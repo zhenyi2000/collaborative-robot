@@ -59,11 +59,12 @@ int begin_tx(Axis* a)
         break;
     case OP_MOVE:
         if (a->sub == SUB_SEND) {
-            int32_t tm = joint2motor(a->target_joint, a->cfg.dir, a->cfg.ratio);
-            uint8_t mdir = tm < 0 ? 1 : 0;
-            a->target_motor = tm < 0 ? (uint32_t)(-tm) : (uint32_t)tm;
+            /* 相对位移 = 目标绝对位置 - 当前绝对位置(下发时快照) */
+            int32_t dist = a->target_motor - a->pos_motor;
+            uint8_t mdir = dist < 0 ? 1 : 0;
+            uint32_t ud = dist < 0 ? (uint32_t)(-dist) : (uint32_t)dist;
             r = zdt::move_trap(&a->drv, mdir, a->move_acc, a->move_dec,
-                               (uint16_t)(a->move_vel * 10u), a->target_motor, 1, 0);
+                               (uint16_t)(a->move_vel * 10u), ud, 1, 0);
         } else if (a->sub == SUB_POLL_VEL) {
             r = zdt::read_reg(&a->drv, zdt::REG_VEL);
         } else {
@@ -141,6 +142,7 @@ void on_tx_done(Axis* a, uint32_t now)
                 a->state = ST_READY;
                 a->op = OP_NONE;
                 a->cpos_joint = 0;   // 单圈回零完成后 cpos 归零(台架实测)
+                a->pos_motor = 0;
             } else {
                 a->t_next = now + POLL_THROTTLE_MS;   // 回零仍在进行
             }
@@ -164,9 +166,10 @@ void on_tx_done(Axis* a, uint32_t now)
         } else {
             v = zdt::decode_reg(zdt::REG_CPOS, a->drv.rx_buf, a->drv.rx_len, &ok);
             if (!ok) { fail(a, FAULT_BAD_RESP); break; }
+            a->pos_motor = v;
             a->cpos_joint = motor2joint(v, a->cfg.dir, a->cfg.ratio);
             if (a->vel_zero >= 2) {
-                int32_t d = (int32_t)((uint32_t)v - a->target_motor);
+                int32_t d = v - a->target_motor;
                 if (d < 0) d = -d;
                 if (d <= (int32_t)a->cfg.settle_tol) {
                     a->state = ST_READY;
@@ -220,6 +223,8 @@ int move(Axis* a, int32_t target_joint, uint16_t vel_rpm, uint16_t acc, uint16_t
     // 软限位越界: 拒绝且不发帧
     if (target_joint < a->cfg.soft_min || target_joint > a->cfg.soft_max) return ERR_LIMIT;
     a->target_joint = target_joint;
+    // 目标绝对位置 = 当前绝对位置 + 位移(move_trap rel=1 相对运动, 判定需绝对目标)
+    a->target_motor = a->pos_motor + joint2motor(target_joint, a->cfg.dir, a->cfg.ratio);
     a->move_vel = vel_rpm;
     a->move_acc = acc;
     a->move_dec = dec;
@@ -274,6 +279,12 @@ void clear_fault(Axis* a)
 {
     zdt::abort(&a->drv);
     if (g_bus_owner == a->idx) g_bus_owner = 0xFF;
+    /* best-effort 失能(不等待响应): 故障路径未失能过, 驱动器仍使能,
+       恢复时重复使能会被 E2 拒(台架实测) -> 先失能保证恢复链路一致。
+       发送后立即 abort 清 busy(不等待响应); 响应残留由下方 flush 清掉。
+       调用方应确保总线空闲(bus_free), 避免与在途事务帧交错 */
+    (void)zdt::set_enable(&a->drv, 0);
+    zdt::abort(&a->drv);
     a->drv.hal->flush(a->drv.hal);
     a->state = ST_DISABLED;
     a->op = OP_NONE;
