@@ -8,7 +8,8 @@
 
     LED 语义:
       启动扫描: 0/6 常亮(停留, 无轴可演示); 6/6 慢闪; N/6 快闪 N 次(指示 5 秒)
-      演示中: 每完成一个往返闪一次(心跳); 故障: 常亮
+      演示中: 每完成一个往返闪一次(心跳)
+      故障: 循环快闪报码(code 次 + 停顿), 数闪烁次数即故障码
 */
 #include "gd32f30x.h"
 #include "systick.h"
@@ -17,6 +18,12 @@
 #include "zdt_proto.h"
 #include "zdt_driver.h"
 #include "hal_can_gd32.h"
+
+/* 观察变量放文件作用域(非匿名 namespace): armcc 不 mangle 变量符号名,
+   Keil Watch 直接输入 g_fault_code / g_hal / g_axis1 即可见 */
+HalCanGd32        g_hal;         /* CAN 后端(静态内存, 零初始化) */
+zdt::Driver       g_axis1;       /* 轴1 事务层 */
+volatile uint8_t  g_fault_code;  /* SWD 观察故障码 */
 
 namespace {
 
@@ -33,10 +40,6 @@ const uint16_t DEMO_ACC        = 100U;      /* 100 RPM/s */
 const uint32_t ARRIVE_TOL      = 100U;      /* 到位容差 10.0° */
 const uint32_t MOVE_TIMEOUT_MS = 60000U;    /* 单程运动超时 */
 const uint32_t ARRIVE_MAX_POLLS = 40000U;   /* 兜底: tick 失效时按轮询次数封顶(~100s@2.5ms/轮) */
-
-HalCanGd32        g_hal;         /* CAN 后端(静态内存, 零初始化) */
-zdt::Driver       g_axis1;       /* 轴1 事务层 */
-volatile uint8_t  g_fault_code;  /* SWD 观察故障码 */
 
 /* 阻塞等待事务完成(zdt helper 只 begin, 这里补 poll) */
 int wait_done(zdt::Driver* d)
@@ -117,12 +120,16 @@ void indicate_scan(uint8_t found)
     led_off();
 }
 
-/* 故障: LED 常亮, SWD 看 g_fault_code */
+/* 故障: 先 LED 循环报码(code 次快闪), 便于无 SWD 读码; g_fault_code 亦供 SWD 观察 */
 void halt_fault(uint8_t code)
 {
     g_fault_code = code;
-    led_on();
     for (;;) {
+        uint8_t i;
+        for (i = 0; i < code; ++i) {
+            led_pulse(150);
+        }
+        delay_1ms(800);
     }
 }
 
