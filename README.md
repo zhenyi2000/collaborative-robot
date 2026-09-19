@@ -22,6 +22,7 @@
 - `6.文档/阶段0-开发环境方案.md` —— WSL2 / 独立 Linux / 纯 Windows 三条路径
 - `6.文档/阶段1-单关节bring-up清单.md` —— 台架逐项验证清单
 - `6.文档/阶段2-S3-GD32硬件联调清单.md` —— 固件↔驱动台架接线、上电顺序、LED 语义、4 项验收步骤
+- `6.文档/阶段2-S4-六轴联调清单.md` —— 六轴 JointAxis 集成：接线拓扑、S4 LED 语义（两段式故障报码）、5 项验收步骤
 - `3.软件/tools/zdt_probe.py` —— CAN 调测工具（scan/read/enable/move/jog/torque/home/monitor）
 - `4.电气/参数核算表.xlsx` —— 先替换黄色示例格，确认硬件能力达标再往下走
 
@@ -37,3 +38,4 @@
 - [x] 阶段 2 S1：**自研 C++ 库 + PC 单测全绿**（2026-09-19）——`driver/`（zdt_proto 协议层 / zdt_driver 事务层 / hal_can 抽象）+ `joint/`（JointAxis 轴状态机 + 6 轴总线仲裁），`test/build.bat` 3 个 exe 全过、`-std=c++03 -Wall -Wextra` 零警告（AC5 兼容守门），黄金字节与台架记录逐字节一致
 - [x] 阶段 2 S2：**GD32 固件工程改造完成**（2026-09-19）——官方 GD32_6_Axis 工程复制到 `3.软件/fw/gd32_robot/` 并接入自研库：CAN 换 PB8/PB9 partial remap（避开 USB-C）、`hal_can_gd32` 中断接收 + 16 帧环形缓冲、systick 毫秒时间源、main.cpp 演示（6 轴扫描 LED 指示→轴 1 使能/回零/trap 往返）；移除官方 can.c/ZDT_X42_V2.c/fifo.c（磁盘保留作对照）；全量重建 **0 Error / 0 Warning**（Code=5846，异常表被链接器 GC，零 C++ 开销）
 - [x] 阶段 2 S3：**硬件联调全部通过**（2026-09-19）——四项验收 A 扫描 6/6 / B ver 读对 / C trap ±10 圈往返 / D 拔线→FAULT(0x09, LED 报码 9 次)→重插复位恢复；`g_tick_ms` 递增确认超时机制生效；故障码观察链路打通（符号不 mangle + LED 报码）。详见 `6.文档/阶段2-S3-GD32硬件联调清单.md`
+- [x] 阶段 2 S4 固件：**六轴 JointAxis 集成完成**（2026-09-19，提交 4a4c7e3）——main.cpp 六轴状态机（逐轴回零→软限位拒绝验证→±2.5 圈往返）；非阻塞 LED 两段式故障报码（轴号+原因）+ 每 2s 自动恢复（`jx::bus_free` 门控 flush，PC 单测 3 exe 全绿）；UV4 全量重建 0E/0W（Code=8264）。**待用户台架执行 5 项验收**：`6.文档/阶段2-S4-六轴联调清单.md`
