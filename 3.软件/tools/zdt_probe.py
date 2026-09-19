@@ -246,8 +246,8 @@ def cmd_simple(args, bus):
         "home-abort": (0x9C, b"\x48"),  # 强制退出回零
     }
     func, params = commands[args.simple]
-    txrx(bus, args.addr, func, params)
-    print(f"#{args.addr} {args.simple} 已发送")
+    raw = txrx(bus, args.addr, func, params)
+    print(f"#{args.addr} {args.simple} ({status_text(raw)})")
 
 
 def cmd_scan(args, bus):
