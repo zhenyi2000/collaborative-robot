@@ -83,6 +83,7 @@ struct Axis {
     int16_t vel_rpm;        // 最新转速(RPM)
     uint16_t fault;         // FAULT_*
     uint8_t vel_zero;       // 连续 vel==0 计数(到位判定)
+    uint8_t home_set_done;  // 回零 E2 已补设过零点(防重试死循环)
     uint32_t last_err;      // 上次总线错误计数
 };
 

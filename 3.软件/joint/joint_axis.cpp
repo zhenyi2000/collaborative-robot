@@ -30,6 +30,7 @@ enum {
     SUB_POLL = 1,      // 节流轮询(回零: oflag)
     SUB_POLL_VEL = 2,  // 节流轮询(运动: vel)
     SUB_POLL_CPOS = 3, // 节流轮询(运动: cpos)
+    SUB_HOME_SET = 4,  // 回零 E2 -> 补设单圈零点(0x93)后重试
 };
 
 uint8_t g_bus_owner = 0xFF;   // 总线仲裁: 0xFF=空闲, 否则=持有事务的轴 idx
@@ -55,6 +56,7 @@ int begin_tx(Axis* a)
         break;
     case OP_HOME:
         if (a->sub == SUB_SEND) r = zdt::home(&a->drv, 0, 0);   // 单圈就近回零
+        else if (a->sub == SUB_HOME_SET) r = zdt::home_set(&a->drv);
         else r = zdt::read_reg(&a->drv, zdt::REG_OFLAG);
         break;
     case OP_MOVE:
@@ -85,7 +87,7 @@ int begin_tx(Axis* a)
 // 总线空闲时该操作是否要发起下一笔事务
 int needs_tx(const Axis* a, uint32_t now)
 {
-    if (a->sub == SUB_SEND) return 1;                   // 链式下一事务立即发起
+    if (a->sub == SUB_SEND || a->sub == SUB_HOME_SET) return 1;  // 链式下一事务立即发起
     return (int32_t)(now - a->t_next) >= 0;             // 轮询节流到期
 }
 
@@ -133,7 +135,20 @@ void on_tx_done(Axis* a, uint32_t now)
             if (st == zdt::ST_OK || st == zdt::ST_HOME_DONE) {
                 a->sub = SUB_POLL;
                 a->t_next = now + POLL_THROTTLE_MS;
-            } else if (st == zdt::ST_COND) fail(a, FAULT_DENIED);
+            } else if (st == zdt::ST_COND) {
+                /* E2: 无单圈零点可回(台架实测: 未 home-set 过的轴回零被拒)。
+                   补设零点(0x93, 存储)后重试一次; 仍 E2 则真故障 -> DENIED */
+                if (!a->home_set_done) {
+                    a->home_set_done = 1;
+                    a->sub = SUB_HOME_SET;
+                } else {
+                    fail(a, FAULT_DENIED);
+                }
+            } else fail(a, FAULT_BAD_RESP);
+        } else if (a->sub == SUB_HOME_SET) {
+            st = zdt::resp_status(&a->drv);
+            if (st == zdt::ST_OK || st == zdt::ST_HOME_DONE) a->sub = SUB_SEND;  // 零点已设, 重发回零
+            else if (st == zdt::ST_COND) fail(a, FAULT_DENIED);
             else fail(a, FAULT_BAD_RESP);
         } else {
             v = zdt::decode_reg(zdt::REG_OFLAG, a->drv.rx_buf, a->drv.rx_len, &ok);
@@ -290,6 +305,7 @@ void clear_fault(Axis* a)
     a->sub = SUB_SEND;
     a->pending = PEND_NONE;
     a->fault = 0;
+    a->home_set_done = 0;
 }
 
 uint8_t bus_free(void)

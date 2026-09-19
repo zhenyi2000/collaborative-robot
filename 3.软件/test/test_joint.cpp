@@ -219,8 +219,59 @@ static void test_enable_denied(void)
     mock_push_status(&g_m, 1, 0xF3, 0xE2);   // 使能 E2 = 已使能 -> 继续回零
     jx::poll(&g_a, 0);
     CHECK_EQ(g_a.state, jx::ST_HOMING);
-    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 回零亦被拒(真未使能) -> DENIED
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 回零被拒 -> 补设零点重试
     jx::poll(&g_a, 0);
+    CHECK_EQ(g_a.state, jx::ST_HOMING);
+    mock_push_status(&g_m, 1, 0x93, 0x02);
+    jx::poll(&g_a, 0);
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 仍被拒(真未使能) -> DENIED
+    jx::poll(&g_a, 0);
+    CHECK_EQ(g_a.state, jx::ST_FAULT);
+    CHECK_EQ(g_a.fault, jx::FAULT_DENIED);
+}
+
+// ---- 回零 E2(无单圈零点) -> 补设零点后重试成功 ----
+static void test_home_set_fallback(void)
+{
+    jx::Config c = cfg_default();
+    setup(&c);
+    CHECK_EQ(jx::enable(&g_a), jx::OK);
+    jx::poll(&g_a, g_t);                     // tx0: 使能
+    mock_push_status(&g_m, 1, 0xF3, 0x02);
+    jx::poll(&g_a, g_t);                     // tx1: 回零
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 无零点被拒
+    jx::poll(&g_a, g_t);                     // tx2: 设零点 0x93
+    {
+        const uint8_t e[4] = {0x93, 0x88, 0x01, 0x6B};
+        check_tx(2, 0x100, 4, e);
+    }
+    mock_push_status(&g_m, 1, 0x93, 0x02);
+    jx::poll(&g_a, g_t);                     // tx3: 重发回零
+    mock_push_status(&g_m, 1, 0x9A, 0x12);
+    jx::poll(&g_a, g_t);                     // 进入 oflag 轮询
+    CHECK_EQ(g_a.state, jx::ST_HOMING);
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_oflag(1, 0x03);
+    jx::poll(&g_a, g_t);
+    CHECK_EQ(g_a.state, jx::ST_READY);
+}
+
+// ---- 补设零点后回零仍 E2 -> DENIED(真故障不误报) ----
+static void test_home_set_then_denied(void)
+{
+    jx::Config c = cfg_default();
+    setup(&c);
+    CHECK_EQ(jx::enable(&g_a), jx::OK);
+    jx::poll(&g_a, g_t);
+    mock_push_status(&g_m, 1, 0xF3, 0x02);
+    jx::poll(&g_a, g_t);
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);
+    jx::poll(&g_a, g_t);
+    mock_push_status(&g_m, 1, 0x93, 0x02);
+    jx::poll(&g_a, g_t);
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 仍被拒 -> 真故障
+    jx::poll(&g_a, g_t);
     CHECK_EQ(g_a.state, jx::ST_FAULT);
     CHECK_EQ(g_a.fault, jx::FAULT_DENIED);
 }
@@ -735,6 +786,8 @@ int main()
     test_home_timeout();
     test_enable_denied();
     test_enable_e2_home_ok();
+    test_home_set_fallback();
+    test_home_set_then_denied();
     test_enable_bad_status();
     test_tx_timeout();
     test_bad_frame();
