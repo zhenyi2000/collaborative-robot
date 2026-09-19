@@ -37,13 +37,40 @@ READ_REGS = {
 }
 CONF_STATE = {"conf": (0x42, 0x6C), "state": (0x43, 0x7A)}
 
-# 缩放因子（初步，待与上位机校准）: 名称 -> (字节数, 除数, 单位)
+# 缩放因子: 名称 -> (字节数, 除数, 单位, 载荷首字节是否为符号位)
+# 响应结构(台架实测确认): Data = [功能码回显, 载荷…, 0x6B尾字节]
+# vbus 已用实测校准(/1000 mV), 其余待与官方上位机对照
 DECODE = {
-    "vbus": (2, 100, "V"), "cbus": (2, 1, "mA"), "cpha": (2, 1, "mA"),
-    "vel": (2, 10, "RPM"), "perr": (2, 10, "°"),
-    "tpos": (4, 10, "°"), "opos": (4, 10, "°"), "cpos": (4, 10, "°"),
-    "temp": (1, 1, "℃"),
+    "vbus": (2, 1000, "V", False),   # 实测 5C17 = 23575 mV = 23.58V ✓
+    "cbus": (2, 1, "mA", False),
+    "cpha": (2, 1, "mA", False),
+    "vel": (2, 10, "RPM", False),
+    "perr": (2, 10, "°", False),
+    "tpos": (4, 10, "°", True),      # 位置类: 符号字节 + u32 BE (°×10)
+    "opos": (4, 10, "°", True),
+    "cpos": (4, 10, "°", True),
+    "temp": (1, 1, "℃", False),
 }
+
+
+def decode_value(name, raw):
+    """按响应结构解码: 跳过功能码回显、去尾 0x6B、按符号位取符号"""
+    if name not in DECODE:
+        return None
+    n, div, unit, signed = DECODE[name]
+    payload = raw[1:]
+    if payload and payload[-1] == 0x6B:
+        payload = payload[:-1]
+    if len(payload) < n + (1 if signed else 0):
+        return None
+    if signed:
+        sign, body = payload[0], payload[1:1 + n]
+        val = int.from_bytes(body, "big")
+        if sign:
+            val = -val
+    else:
+        val = int.from_bytes(payload[:n], "big")
+    return f"{val/div:.2f}{unit}"
 
 # PCANBasic TPCANStatus 状态位(仅 pcan 后端有意义; socketcan 后端无 status 方法)
 PCAN_STATUS_BITS = {
@@ -117,11 +144,9 @@ def fmt_resp(name, raw):
     if raw is None:
         return "无响应(超时)"
     s = " ".join(f"{b:02X}" for b in raw)
-    if name in DECODE:
-        n, div, unit = DECODE[name]
-        if len(raw) >= n:
-            val = int.from_bytes(raw[:n], "big")
-            return f"{s}  解码: {val/div:.2f}{unit}(初步,待校准)"
+    dec = decode_value(name, raw)
+    if dec:
+        return f"{s}  解码: {dec}(初步,待校准)"
     return s
 
 
@@ -267,11 +292,7 @@ def cmd_monitor(args, bus):
                     print(f"{t} #{args.addr} {name}: 无响应")
                     continue
                 s = " ".join(f"{b:02X}" for b in raw)
-                dec = ""
-                if name in DECODE:
-                    n, div, unit = DECODE[name]
-                    if len(raw) >= n:
-                        dec = f"{int.from_bytes(raw[:n],'big')/div:.2f}{unit}"
+                dec = decode_value(name, raw) or ""
                 print(f"{t} #{args.addr} {label}: {dec:>12}  [{s}]")
                 if out:
                     writer.writerow([t, args.addr, label, s, dec])
