@@ -196,15 +196,16 @@ def cmd_stop(args, bus):
 def cmd_jog(args, bus):
     vel = abs(int(round(args.vel * 10)))
     params = struct.pack(">BHHB", 1 if args.dir else 0, 0, vel, 0)
-    txrx(bus, args.addr, 0xF6, params)
-    print(f"#{args.addr} 速度模式: {'CCW' if args.dir else 'CW'} {args.vel:.1f} RPM (按 Ctrl+C 停, 需手动 stop)")
+    raw = txrx(bus, args.addr, 0xF6, params)
+    print(f"#{args.addr} 速度模式: {'CCW' if args.dir else 'CW'} {args.vel:.1f} RPM "
+          f"({status_text(raw)}, 按 Ctrl+C 停, 需手动 stop)")
 
 
 def cmd_torque(args, bus):
     torque = min(4000, abs(args.ma))
     params = struct.pack(">BHHB", 1 if args.neg else 0, args.ramp, torque, 0)
-    txrx(bus, args.addr, 0xF5, params)
-    print(f"#{args.addr} 力矩模式: {('-' if args.neg else '+')}{torque} mA, 斜率 {args.ramp} mA/s")
+    raw = txrx(bus, args.addr, 0xF5, params)
+    print(f"#{args.addr} 力矩模式: {('-' if args.neg else '+')}{torque} mA, 斜率 {args.ramp} mA/s ({status_text(raw)})")
 
 
 def cmd_move(args, bus):
@@ -213,10 +214,10 @@ def cmd_move(args, bus):
     vel = abs(int(round(args.vel * 10)))
     params = struct.pack(">BHHHIBB", 1 if args.dir else 0, args.acc, args.dec,
                          vel, pos, 0 if args.rel else 1, 1 if args.sync else 0)
-    txrx(bus, args.addr, 0xFD, params)
+    raw = txrx(bus, args.addr, 0xFD, params)
     print(f"#{args.addr} 梯形位置: {args.deg:.1f}° {'(相对)' if args.rel else '(绝对)'}, "
           f"最大 {args.vel:.1f} RPM, acc={args.acc} dec={args.dec} RPM/s, "
-          f"{'已入同步队列, 发 sync 触发' if args.sync else '立即执行'}")
+          f"{'已入同步队列, 发 sync 触发' if args.sync else '立即执行'} ({status_text(raw)})")
 
 
 def cmd_bypass(args, bus):
@@ -225,8 +226,8 @@ def cmd_bypass(args, bus):
     vel = abs(int(round(args.vel * 10)))
     params = struct.pack(">BHIBB", 1 if args.dir else 0, vel, pos,
                          0 if args.rel else 1, 1 if args.sync else 0)
-    txrx(bus, args.addr, 0xFB, params)
-    print(f"#{args.addr} 直通限速位置: {args.deg:.1f}°")
+    raw = txrx(bus, args.addr, 0xFB, params)
+    print(f"#{args.addr} 直通限速位置: {args.deg:.1f}° ({status_text(raw)})")
 
 
 def cmd_home(args, bus):
