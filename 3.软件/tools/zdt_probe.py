@@ -175,7 +175,9 @@ def status_text(raw):
             return "OK"
         if s == 0xE2:
             return "条件不满足(如未使能/堵转保护)"
-        if s in (0x00, 0xEE):
+        if s == 0x12:
+            return "已执行(实测: 0x9A回零响应, 回零完成后cpos归零)"
+        if s in (0x00, 0x86, 0xEE):
             return "命令错误"
         return f"状态 0x{s:02X}(未知)"
     return " ".join(f"{b:02X}" for b in raw)
