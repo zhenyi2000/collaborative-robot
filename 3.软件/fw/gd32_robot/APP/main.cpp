@@ -136,17 +136,7 @@ uint8_t  demo_sub;      /* 往返子相位: 0=去(+demo) 1=回(-demo) */
 uint32_t retry_next[6]; /* 故障恢复重试节流 */
 uint8_t  prev_state[6]; /* 上周期状态(检测 READY 沿) */
 
-/* 6 轴全 READY(phase0->1 条件) */
-uint8_t all_ready(void)
-{
-    uint8_t i;
-    for (i = 0; i < 6; ++i) {
-        if (g_axes[i].state != jx::ST_READY) return 0;
-    }
-    return 1;
-}
-
-/* 非 FAULT 轴全 READY(往返同步条件: 故障轴豁免, 恢复后自动纳入) */
+/* 非 FAULT 轴全 READY(相位推进同步条件: 故障轴豁免, 恢复后自动纳入) */
 uint8_t ready_except_fault(void)
 {
     uint8_t i;
@@ -214,7 +204,8 @@ void demo_tick(uint32_t now)
                 (void)jx::enable(&g_axes[i]);
             }
         }
-        if (all_ready()) g_phase = 1;
+        /* 非故障轴全 READY 即进入下一相位(与 phase 2 同步条件一致: 故障轴豁免, 恢复后自动纳入) */
+        if (ready_except_fault()) g_phase = 1;
     } else if (g_phase == 1) {
         /* 软限位拒绝验证: move(2×demo) 必须被 ERR_LIMIT 拒绝且不发帧 */
         int r = jx::move(&g_axes[0], 2 * demo_joint(0), DEMO_VEL, DEMO_ACC, DEMO_ACC);
