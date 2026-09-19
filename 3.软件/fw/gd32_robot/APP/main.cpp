@@ -1,84 +1,248 @@
 /*!
     \file    main.cpp
-    \brief   阶段2 S2 固件演示: 6 轴扫描(LED 指示) -> 轴1 使能/回零/trap 往返
-
-    无 printf, 状态全部通过 LED(PB2)表达, 细节用 SWD 观察:
-      g_fault_code —— 故障码(halt_fault 参数, 0x80=CAN 初始化失败)
-      g_hal / g_axis1 —— 后端与事务层内部状态
+    \brief   阶段2 S4 固件演示: 6 轴 JointAxis 状态机集成(使能/回零/软限位/往返/单轴故障隔离)
 
     LED 语义:
-      启动扫描: 0/6 常亮(停留, 无轴可演示); 6/6 慢闪; N/6 快闪 N 次(指示 5 秒)
-      演示中: 每完成一个往返闪一次(心跳)
-      故障: 循环快闪报码(code 次 + 停顿), 数闪烁次数即故障码
+      启动扫描: 0/6 常亮(停留); 6/6 慢闪; N/6 快闪 N 次(指示 5 秒)
+      逐轴回零: 每轴 READY 快闪 1 次(200ms 拍)
+      软限位拒绝验证: 快闪 2 次(200ms 拍)
+      往返演示: 每轮(6 轴去+回)心跳闪 1 次
+      故障(非阻塞报码循环, 其余轴照常运行):
+        闪(轴号+1)次 -> 停 1.2s -> 闪原因次 -> 停 2s
+        原因码 = jx::FAULT_*(1=TX 2=超时 3=坏响应 4=拒绝 5=回零超时 6=回零失败 7=运动超时 8=总线错误)
+        特殊码 9 = 软限位拦截失败(演示自检)
+
+    SWD 观察(文件作用域, 符号不 mangle):
+      g_axes / g_fault_axis(0xFF=无) / g_fault_kind / g_phase(0=回零 1=限位验证 2=往返) / g_limit_ok / g_hal
 */
 #include "gd32f30x.h"
 #include "systick.h"
 #include "board.h"
 #include "delay.h"
+#include "joint_axis.h"
 #include "zdt_proto.h"
-#include "zdt_driver.h"
 #include "hal_can_gd32.h"
 
-/* 观察变量放文件作用域(非匿名 namespace): armcc 不 mangle 变量符号名,
-   Keil Watch 直接输入 g_fault_code / g_hal / g_axis1 即可见 */
-HalCanGd32        g_hal;         /* CAN 后端(静态内存, 零初始化) */
-zdt::Driver       g_axis1;       /* 轴1 事务层 */
-volatile uint8_t  g_fault_code;  /* SWD 观察故障码 */
+/* ---- 观察变量(文件作用域: armcc 不 mangle 变量符号, Keil Watch 直接可见) ---- */
+HalCanGd32        g_hal;          /* CAN 后端 */
+jx::Axis          g_axes[6];      /* 6 轴状态机 */
+volatile uint8_t  g_fault_axis;   /* 故障轴 idx 0-5, 0xFF=无 */
+volatile uint8_t  g_fault_kind;   /* 故障原因 jx::FAULT_*, 特殊 9=限位拦截失败 */
+volatile uint8_t  g_phase;        /* 0=逐轴回零 1=软限位拒绝验证 2=六轴往返 */
+volatile uint8_t  g_limit_ok;     /* 1=软限位拒绝验证通过 */
 
 namespace {
 
-// ---- LED(PB2 蓝灯, 高有效, WeAct BluePill Plus 原理图) ----
+/* ---- LED(PB2 蓝灯, 高有效, WeAct BluePill Plus 原理图) ---- */
 void led_on(void)  { gpio_bit_set(GPIOB, GPIO_PIN_2); }
 void led_off(void) { gpio_bit_reset(GPIOB, GPIO_PIN_2); }
-/* 亮/灭各 ms 的一拍 */
+/* 阻塞一拍(仅启动阶段用: 无在途事务, 阻塞安全) */
 void led_pulse(uint32_t ms) { led_on(); delay_1ms(ms); led_off(); delay_1ms(ms); }
 
-// ---- 轴1 演示参数(电机侧, 0.1° 单位) ----
-const uint32_t DEMO_POS        = 36000U;    /* ±36000 = ±10 圈 */
-const uint16_t DEMO_VEL        = 1000U;     /* 100.0 RPM */
-const uint16_t DEMO_ACC        = 100U;      /* 100 RPM/s */
-const uint32_t ARRIVE_TOL      = 100U;      /* 到位容差 10.0° */
-const uint32_t MOVE_TIMEOUT_MS = 60000U;    /* 单程运动超时 */
-const uint32_t ARRIVE_MAX_POLLS = 40000U;   /* 兜底: tick 失效时按轮询次数封顶(~100s@2.5ms/轮) */
+/* ---- 演示参数 ---- */
+const int32_t  DEMO_MOTOR = 9000;   /* 往返位移: 电机侧 2.5 圈; 关节侧 = 9000/ratio */
+const uint16_t DEMO_VEL   = 60;     /* 60 RPM */
+const uint16_t DEMO_ACC   = 50;     /* 50 RPM/s */
+const uint32_t RETRY_MS   = 2000;   /* 故障轴恢复重试节流 */
+const uint8_t  FAULT_DEMO_LIMIT = 9;/* 特殊报码: 软限位拦截失败 */
 
-/* 阻塞等待事务完成(zdt helper 只 begin, 这里补 poll) */
-int wait_done(zdt::Driver* d)
+/* ---- 6 轴配置: addr/ratio/dir/软限位(±位移×1.2)/容差/超时(0=默认) ----
+   J1-J3 ratio=100 -> 关节侧 ±90(±9°); J4-J6 ratio=30 -> ±300(±30°)
+   软限位按"相对位移"语义配置(move 为 rel=1 相对运动), 绝对位置限位留轨迹层(阶段3) */
+static const jx::Config g_cfgs[6] = {
+    {1, 100, +1, -108, +108, 20, 0, 0},
+    {2, 100, +1, -108, +108, 20, 0, 0},
+    {3, 100, +1, -108, +108, 20, 0, 0},
+    {4,  30, +1, -360, +360, 20, 0, 0},
+    {5,  30, +1, -360, +360, 20, 0, 0},
+    {6,  30, +1, -360, +360, 20, 0, 0},
+};
+
+/* 每轴关节侧演示位移(9000/ratio) */
+int32_t demo_joint(uint8_t i)
 {
-    for (;;) {
-        int r = zdt::poll(d);
-        if (r != zdt::RES_BUSY) return r;
-    }
+    return DEMO_MOTOR / (int32_t)g_cfgs[i].ratio;
 }
 
-/* 阻塞读 cpos(电机侧 0.1°, 有符号); ok=0 表示读失败 */
-int32_t read_cpos(zdt::Driver* d, int* ok)
+/* ---- 非阻塞 LED 状态机(主循环周期调用; 报码优先于心跳) ---- */
+enum { LED_IDLE = 0, LED_CODE, LED_BEAT };
+uint8_t  led_mode;       /* LED_IDLE/LED_CODE/LED_BEAT */
+uint8_t  led_seg;        /* 报码: 0=闪段 1=停1.2s 2=闪段 3=停2s */
+uint8_t  led_cnt;        /* 段内剩余拍数 */
+uint8_t  led_on_off;     /* 拍内相位: 0=亮 1=灭 */
+uint8_t  led_beat_cnt;   /* 心跳拍待播数 */
+uint32_t led_next;       /* 下一相位切换时刻 */
+
+/* 开始故障报码循环(段1=轴号+1 拍, 段2=原因码拍) */
+void led_code_start(void)
 {
-    if (zdt::RES_OK != zdt::run(d, zdt::REG_CPOS, 0, 0, 0)) {
-        *ok = 0;
-        return 0;
-    }
-    uint8_t okv = 0;
-    int32_t v = zdt::decode_reg(zdt::REG_CPOS, d->rx_buf, d->rx_len, &okv);
-    *ok = okv;
-    return v;
+    led_mode = LED_CODE;
+    led_seg = 0;
+    led_cnt = (uint8_t)(g_fault_axis + 1U);
+    led_on_off = 0;
+    led_on();
+    led_next = tick_ms() + 150;
 }
 
-/* 等待 cpos 到达 target(阻塞); 1=到达, 0=超时 */
-int wait_arrive(zdt::Driver* d, uint32_t target, uint32_t timeout_ms)
+/* 心跳请求 n 拍(报码中忽略) */
+void led_beat_req(uint8_t n)
 {
-    uint32_t t0 = tick_ms();
-    uint32_t polls = 0;
-    for (;;) {
-        int ok = 0;
-        int32_t cpos = read_cpos(d, &ok);
-        if (ok) {
-            int32_t err = cpos - (int32_t)target;
-            if (err < 0) err = -err;
-            if ((uint32_t)err <= ARRIVE_TOL) return 1;
+    led_beat_cnt = (uint8_t)(led_beat_cnt + n);
+}
+
+void led_tick(uint32_t now)
+{
+    if ((int32_t)(now - led_next) < 0) return;
+    if (led_mode == LED_BEAT) {
+        if (led_on_off == 0) { led_off(); led_on_off = 1; led_next = now + 200; }
+        else { led_mode = LED_IDLE; }
+        return;
+    }
+    if (led_mode == LED_CODE) {
+        if (led_seg == 1 || led_seg == 3) {
+            /* 段间停顿结束 -> 下一闪段 */
+            led_seg = (led_seg == 1) ? 2 : 0;
+            led_cnt = (led_seg == 2) ? g_fault_kind : (uint8_t)(g_fault_axis + 1U);
+            led_on_off = 0;
+            led_on();
+            led_next = now + 150;
+            return;
         }
-        ++polls;
-        /* 主超时: 60s(tick_ms); 兜底: tick 失效时按轮询次数封顶 */
-        if (((tick_ms() - t0) > timeout_ms) || (polls > ARRIVE_MAX_POLLS)) return 0;
+        /* 闪段内一拍 */
+        if (led_on_off == 0) {
+            led_off(); led_on_off = 1; led_next = now + 150;
+        } else if (--led_cnt == 0) {
+            led_seg = (led_seg == 0) ? 1 : 3;
+            led_next = now + ((led_seg == 1) ? 1200 : 2000);
+        } else {
+            led_on_off = 0;
+            led_on();
+            led_next = now + 150;
+        }
+        return;
+    }
+    /* IDLE: 播心跳拍 */
+    if (led_beat_cnt) {
+        --led_beat_cnt;
+        led_mode = LED_BEAT;
+        led_on_off = 0;
+        led_on();
+        led_next = now + 200;
+    }
+}
+
+/* ---- 演示状态 ---- */
+uint8_t  demo_sub;      /* 往返子相位: 0=去(+demo) 1=回(-demo) */
+uint32_t retry_next[6]; /* 故障恢复重试节流 */
+uint8_t  prev_state[6]; /* 上周期状态(检测 READY 沿) */
+
+/* 6 轴全 READY(phase0->1 条件) */
+uint8_t all_ready(void)
+{
+    uint8_t i;
+    for (i = 0; i < 6; ++i) {
+        if (g_axes[i].state != jx::ST_READY) return 0;
+    }
+    return 1;
+}
+
+/* 非 FAULT 轴全 READY(往返同步条件: 故障轴豁免, 恢复后自动纳入) */
+uint8_t ready_except_fault(void)
+{
+    uint8_t i;
+    for (i = 0; i < 6; ++i) {
+        if (g_axes[i].state == jx::ST_FAULT) continue;
+        if (g_axes[i].state != jx::ST_READY) return 0;
+    }
+    return 1;
+}
+
+/* 对所有 READY 轴下 move(sign*demo_joint) */
+void move_all(int32_t sign)
+{
+    uint8_t i;
+    for (i = 0; i < 6; ++i) {
+        if (g_axes[i].state != jx::ST_READY) continue;
+        (void)jx::move(&g_axes[i], sign * demo_joint(i), DEMO_VEL, DEMO_ACC, DEMO_ACC);
+    }
+}
+
+void demo_tick(uint32_t now)
+{
+    uint8_t i;
+
+    /* 故障扫描: 首个 FAULT 轴进入报码; 全部恢复后报码停止 */
+    uint8_t f = 0xFF;
+    for (i = 0; i < 6; ++i) {
+        if (g_axes[i].state == jx::ST_FAULT) { f = i; break; }
+    }
+    if (f != g_fault_axis) {
+        if (f != 0xFF) {
+            g_fault_axis = f;
+            g_fault_kind = (uint8_t)g_axes[f].fault;
+            led_code_start();
+        } else {
+            g_fault_axis = 0xFF;
+            led_mode = LED_IDLE;
+            led_off();
+        }
+    }
+
+    /* 故障轴自动恢复(2s 节流; 总线空闲时 clear_fault, 避免 flush 误伤他轴在途响应) */
+    for (i = 0; i < 6; ++i) {
+        if (g_axes[i].state == jx::ST_FAULT && (int32_t)(now - retry_next[i]) >= 0) {
+            retry_next[i] = now + RETRY_MS;
+            if (jx::bus_free()) {
+                jx::clear_fault(&g_axes[i]);
+                (void)jx::enable(&g_axes[i]);
+            }
+        }
+    }
+
+    /* READY 沿: 心跳一拍(逐轴回零进度/恢复进度指示) */
+    for (i = 0; i < 6; ++i) {
+        if (prev_state[i] != jx::ST_READY && g_axes[i].state == jx::ST_READY) {
+            led_beat_req(1);
+        }
+        prev_state[i] = g_axes[i].state;
+    }
+
+    if (g_phase == 0) {
+        /* 逐轴回零: 对空闲 DISABLED 轴逐个 enable(单飞仲裁天然串行推进) */
+        for (i = 0; i < 6; ++i) {
+            if (g_axes[i].state == jx::ST_DISABLED && g_axes[i].pending == jx::PEND_NONE) {
+                (void)jx::enable(&g_axes[i]);
+            }
+        }
+        if (all_ready()) g_phase = 1;
+    } else if (g_phase == 1) {
+        /* 软限位拒绝验证: move(2×demo) 必须被 ERR_LIMIT 拒绝且不发帧 */
+        int r = jx::move(&g_axes[0], 2 * demo_joint(0), DEMO_VEL, DEMO_ACC, DEMO_ACC);
+        if (r == jx::ERR_LIMIT) {
+            g_limit_ok = 1;
+            demo_sub = 0;
+            g_phase = 2;
+            led_beat_req(2);   /* 快闪 2 次表示验证通过 */
+        } else if (r == jx::OK) {
+            /* 拦截失败: 软限位没拦住! 报特殊码 9 停留 */
+            g_fault_axis = 0;
+            g_fault_kind = FAULT_DEMO_LIMIT;
+            led_code_start();
+            g_phase = 0xFF;    /* 演示停留 */
+        }
+        /* ERR_STATE: 轴未就绪, 下周期重试 */
+    } else if (g_phase == 2) {
+        /* 六轴往返: 非故障轴全 READY -> 交替下 +demo / -demo */
+        if (ready_except_fault()) {
+            if (demo_sub == 0) {
+                move_all(+1);
+                demo_sub = 1;
+            } else {
+                move_all(-1);
+                demo_sub = 0;
+                led_beat_req(1);   /* 一轮往返心跳 */
+            }
+        }
     }
 }
 
@@ -120,56 +284,6 @@ void indicate_scan(uint8_t found)
     led_off();
 }
 
-/* 故障: 先 LED 循环报码(code 次快闪), 便于无 SWD 读码; g_fault_code 亦供 SWD 观察 */
-void halt_fault(uint8_t code)
-{
-    g_fault_code = code;
-    for (;;) {
-        uint8_t i;
-        for (i = 0; i < code; ++i) {
-            led_pulse(150);
-        }
-        delay_1ms(800);
-    }
-}
-
-/* 轴1 演示: 使能 -> 回零 -> trap ±10 圈往返(循环) */
-void demo_axis1(void)
-{
-    zdt::Driver* d = &g_axis1;
-    zdt::init(d, &g_hal.base, tick_ms, 1);
-
-    /* 使能(响应状态必须 OK) */
-    if (zdt::RES_OK != zdt::set_enable(d, 1)) halt_fault(1);
-    if (zdt::RES_OK != wait_done(d))          halt_fault(2);
-    if (zdt::ST_OK != zdt::resp_status(d))    halt_fault(3);
-
-    /* 回零(模式 0): 写响应即时返回, 回零运动异步进行; 接受 0x12(已执行)/0x02 */
-    if (zdt::RES_OK != zdt::home(d, 0, 0)) halt_fault(4);
-    if (zdt::RES_OK != wait_done(d))       halt_fault(5);
-    {
-        uint8_t s = zdt::resp_status(d);
-        if (s != zdt::ST_OK && s != zdt::ST_HOME_DONE) halt_fault(6);
-    }
-    /* 等待回零运动完成 */
-    delay_1ms(5000);
-
-    for (;;) {
-        /* 正向 +10 圈(dir 0=正, 1=负; rel=1 相对) */
-        if (zdt::RES_OK != zdt::move_trap(d, 0, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(7);
-        if (zdt::RES_OK != wait_done(d)) halt_fault(8);
-        if (!wait_arrive(d, DEMO_POS, MOVE_TIMEOUT_MS)) halt_fault(9);
-        delay_1ms(500);
-        /* 反向回到 0 */
-        if (zdt::RES_OK != zdt::move_trap(d, 1, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(10);
-        if (zdt::RES_OK != wait_done(d)) halt_fault(11);
-        if (!wait_arrive(d, 0U, MOVE_TIMEOUT_MS)) halt_fault(12);
-        delay_1ms(500);
-        /* 一个往返 LED 闪一次(心跳) */
-        led_pulse(200);
-    }
-}
-
 }  // namespace
 
 int main(void)
@@ -180,12 +294,35 @@ int main(void)
 
     /* CAN 后端(PB8/PB9 partial remap, 500kbps, 中断接收) */
     halcan_gd32::init(&g_hal);
-    if (0 != g_hal.base.init(&g_hal.base)) halt_fault(0x80);
+    if (0 != g_hal.base.init(&g_hal.base)) {
+        /* 初始化失败: LED 常亮停留(SWD 看 g_hal) */
+        led_on();
+        for (;;) {
+        }
+    }
+
+    /* 6 轴状态机初始化 */
+    uint8_t i;
+    for (i = 0; i < 6; ++i) {
+        jx::init(&g_axes[i], i, &g_hal.base, tick_ms, &g_cfgs[i]);
+    }
+    g_fault_axis = 0xFF;
+    g_phase = 0;
+    g_limit_ok = 0;
+    for (i = 0; i < 6; ++i) {
+        retry_next[i] = 0;
+    }
 
     /* 6 轴扫描 + LED 指示(0/6 常亮停留, 其余指示 5 秒后继续) */
     indicate_scan(scan_axes());
 
-    /* 轴1 演示(不返回) */
-    demo_axis1();
-    return 0;
+    /* 主循环: poll 6 轴(无阻塞) + 演示推进 + 非阻塞 LED 表达 */
+    for (;;) {
+        uint32_t now = tick_ms();
+        for (i = 0; i < 6; ++i) {
+            jx::poll(&g_axes[i], now);
+        }
+        demo_tick(now);
+        led_tick(now);
+    }
 }

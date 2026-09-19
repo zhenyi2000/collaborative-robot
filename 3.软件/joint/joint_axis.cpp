@@ -282,6 +282,11 @@ void clear_fault(Axis* a)
     a->fault = 0;
 }
 
+uint8_t bus_free(void)
+{
+    return g_bus_owner == 0xFF;
+}
+
 int32_t motor2joint(int32_t motor_deci, int8_t dir, uint16_t ratio)
 {
     if (ratio == 0) return 0;

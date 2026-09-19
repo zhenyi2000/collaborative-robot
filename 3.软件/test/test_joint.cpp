@@ -518,11 +518,14 @@ static void test_clear_fault_recover(void)
 {
     jx::Config c = cfg_default();
     setup(&c);
+    CHECK_EQ(jx::bus_free(), 1);             // 初始总线空闲
     CHECK_EQ(jx::enable(&g_a), jx::OK);
     jx::poll(&g_a, 0);
+    CHECK_EQ(jx::bus_free(), 0);             // 在途事务占住总线
     mock_push_status(&g_m, 1, 0xF4, 0x02);   // 坏响应 -> FAULT
     jx::poll(&g_a, 0);
     CHECK_EQ(g_a.state, jx::ST_FAULT);
+    CHECK_EQ(jx::bus_free(), 1);             // fail() 释放总线
 
     // 故障期间残留帧
     mock_push_status(&g_m, 1, 0xF3, 0x02);

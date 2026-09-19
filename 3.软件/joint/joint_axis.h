@@ -91,6 +91,7 @@ int  disable(Axis* a);  // 请求失能 (READY/MOVING -> DISABLED)
 int  move(Axis* a, int32_t target_joint, uint16_t vel_rpm, uint16_t acc, uint16_t dec);
 void poll(Axis* a, uint32_t now);   // 主循环每周期调用
 void clear_fault(Axis* a);          // 清总线缓冲+复位到 DISABLED, 随后重新 enable
+uint8_t bus_free(void);             // 总线是否空闲(主循环可在空闲时安全 clear_fault+flush)
 
 // 单位换算(纯函数): 电机侧 0.1° <-> 关节侧 0.1°, 就近舍入(半值远离零)
 int32_t motor2joint(int32_t motor_deci, int8_t dir, uint16_t ratio);
