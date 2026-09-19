@@ -231,8 +231,8 @@ def cmd_bypass(args, bus):
 
 
 def cmd_home(args, bus):
-    txrx(bus, args.addr, 0x9A, bytes([args.mode, 1 if args.sync else 0]))
-    print(f"#{args.addr} 触发回零(模式{args.mode})")
+    raw = txrx(bus, args.addr, 0x9A, bytes([args.mode, 1 if args.sync else 0]))
+    print(f"#{args.addr} 触发回零(模式{args.mode}) ({status_text(raw)})")
 
 
 def cmd_simple(args, bus):
