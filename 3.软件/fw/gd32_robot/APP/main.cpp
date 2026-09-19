@@ -32,6 +32,7 @@ const uint16_t DEMO_VEL        = 1000U;     /* 100.0 RPM */
 const uint16_t DEMO_ACC        = 100U;      /* 100 RPM/s */
 const uint32_t ARRIVE_TOL      = 100U;      /* 到位容差 10.0° */
 const uint32_t MOVE_TIMEOUT_MS = 60000U;    /* 单程运动超时 */
+const uint32_t ARRIVE_MAX_POLLS = 40000U;   /* 兜底: tick 失效时按轮询次数封顶(~100s@2.5ms/轮) */
 
 HalCanGd32        g_hal;         /* CAN 后端(静态内存, 零初始化) */
 zdt::Driver       g_axis1;       /* 轴1 事务层 */
@@ -63,6 +64,7 @@ int32_t read_cpos(zdt::Driver* d, int* ok)
 int wait_arrive(zdt::Driver* d, uint32_t target, uint32_t timeout_ms)
 {
     uint32_t t0 = tick_ms();
+    uint32_t polls = 0;
     for (;;) {
         int ok = 0;
         int32_t cpos = read_cpos(d, &ok);
@@ -71,7 +73,9 @@ int wait_arrive(zdt::Driver* d, uint32_t target, uint32_t timeout_ms)
             if (err < 0) err = -err;
             if ((uint32_t)err <= ARRIVE_TOL) return 1;
         }
-        if ((tick_ms() - t0) > timeout_ms) return 0;
+        ++polls;
+        /* 主超时: 60s(tick_ms); 兜底: tick 失效时按轮询次数封顶 */
+        if (((tick_ms() - t0) > timeout_ms) || (polls > ARRIVE_MAX_POLLS)) return 0;
     }
 }
 
@@ -144,13 +148,13 @@ void demo_axis1(void)
     delay_1ms(5000);
 
     for (;;) {
-        /* 正向 +10 圈 */
-        if (zdt::RES_OK != zdt::move_trap(d, 1, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(7);
+        /* 正向 +10 圈(dir 0=正, 1=负; rel=1 相对) */
+        if (zdt::RES_OK != zdt::move_trap(d, 0, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(7);
         if (zdt::RES_OK != wait_done(d)) halt_fault(8);
         if (!wait_arrive(d, DEMO_POS, MOVE_TIMEOUT_MS)) halt_fault(9);
         delay_1ms(500);
         /* 反向回到 0 */
-        if (zdt::RES_OK != zdt::move_trap(d, 0, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(10);
+        if (zdt::RES_OK != zdt::move_trap(d, 1, DEMO_ACC, DEMO_ACC, DEMO_VEL, DEMO_POS, 1, 0)) halt_fault(10);
         if (zdt::RES_OK != wait_done(d)) halt_fault(11);
         if (!wait_arrive(d, 0U, MOVE_TIMEOUT_MS)) halt_fault(12);
         delay_1ms(500);
