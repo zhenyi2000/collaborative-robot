@@ -122,8 +122,9 @@ void on_tx_done(Axis* a, uint32_t now)
     switch (a->op) {
     case OP_ENABLE:
         st = zdt::resp_status(&a->drv);
-        if (st == zdt::ST_OK) { a->op = OP_HOME; a->sub = SUB_SEND; }
-        else if (st == zdt::ST_COND) fail(a, FAULT_DENIED);
+        /* OK=使能成功; E2=驱动器已使能(故障恢复路径, 未失能过) -> 同样进入回零。
+           若真未使能(如电源异常), 回零命令同样会被 E2 拒 -> FAULT_DENIED */
+        if (st == zdt::ST_OK || st == zdt::ST_COND) { a->op = OP_HOME; a->sub = SUB_SEND; }
         else fail(a, FAULT_BAD_RESP);
         break;
     case OP_HOME:
@@ -277,14 +278,12 @@ void poll(Axis* a, uint32_t now)
 
 void clear_fault(Axis* a)
 {
+    /* 注意: 不发失能帧。故障路径驱动器仍使能, 恢复时使能命令会被 E2 拒,
+       由 OP_ENABLE 的 E2 容忍路径跳过使能直接回零(见 on_tx_done);
+       fire-and-forget 失能帧的响应会残留污染下一个事务(台架实测), 故不用。
+       调用方应确保总线空闲(bus_free), 避免 flush 误伤他轴在途响应 */
     zdt::abort(&a->drv);
     if (g_bus_owner == a->idx) g_bus_owner = 0xFF;
-    /* best-effort 失能(不等待响应): 故障路径未失能过, 驱动器仍使能,
-       恢复时重复使能会被 E2 拒(台架实测) -> 先失能保证恢复链路一致。
-       发送后立即 abort 清 busy(不等待响应); 响应残留由下方 flush 清掉。
-       调用方应确保总线空闲(bus_free), 避免与在途事务帧交错 */
-    (void)zdt::set_enable(&a->drv, 0);
-    zdt::abort(&a->drv);
     a->drv.hal->flush(a->drv.hal);
     a->state = ST_DISABLED;
     a->op = OP_NONE;

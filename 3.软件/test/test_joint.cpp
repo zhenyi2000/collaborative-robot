@@ -216,10 +216,31 @@ static void test_enable_denied(void)
     setup(&c);
     CHECK_EQ(jx::enable(&g_a), jx::OK);
     jx::poll(&g_a, 0);
-    mock_push_status(&g_m, 1, 0xF3, 0xE2);
+    mock_push_status(&g_m, 1, 0xF3, 0xE2);   // 使能 E2 = 已使能 -> 继续回零
+    jx::poll(&g_a, 0);
+    CHECK_EQ(g_a.state, jx::ST_HOMING);
+    mock_push_status(&g_m, 1, 0x9A, 0xE2);   // 回零亦被拒(真未使能) -> DENIED
     jx::poll(&g_a, 0);
     CHECK_EQ(g_a.state, jx::ST_FAULT);
     CHECK_EQ(g_a.fault, jx::FAULT_DENIED);
+}
+
+// ---- 恢复路径: 使能 E2(已使能) 跳使能直接回零成功 ----
+static void test_enable_e2_home_ok(void)
+{
+    jx::Config c = cfg_default();
+    setup(&c);
+    CHECK_EQ(jx::enable(&g_a), jx::OK);
+    jx::poll(&g_a, 0);
+    mock_push_status(&g_m, 1, 0xF3, 0xE2);
+    jx::poll(&g_a, 0);                       // tx: 回零
+    mock_push_status(&g_m, 1, 0x9A, 0x12);
+    jx::poll(&g_a, 0);                       // 进入 oflag 轮询
+    g_t += 100;
+    jx::poll(&g_a, g_t);
+    push_oflag(1, 0x03);
+    jx::poll(&g_a, g_t);
+    CHECK_EQ(g_a.state, jx::ST_READY);
 }
 
 // ---- 使能响应状态异常 ----
@@ -602,13 +623,13 @@ static void test_clear_fault_recover(void)
     CHECK_EQ(g_a.state, jx::ST_DISABLED);
     CHECK_EQ(g_a.fault, 0);
     CHECK_EQ(mock_rx_count(&g_m), 0);        // 接收缓冲已清
-    CHECK_EQ(mock_tx_count(&g_m), 2);        // clear_fault 多发一帧 best-effort 失能
+    CHECK_EQ(mock_tx_count(&g_m), 1);        // clear_fault 不发帧
 
     // 重新使能成功
     CHECK_EQ(jx::enable(&g_a), jx::OK);
     jx::poll(&g_a, 0);
     CHECK_EQ(g_a.state, jx::ST_HOMING);
-    CHECK_EQ(mock_tx_count(&g_m), 3);
+    CHECK_EQ(mock_tx_count(&g_m), 2);
     // 收尾: 完成在途事务, 释放总线(g_bus_owner 为模块级全局)
     mock_push_status(&g_m, 1, 0xF3, 0x02);
     jx::poll(&g_a, 0);
@@ -713,6 +734,7 @@ int main()
     test_home_fail_flag();
     test_home_timeout();
     test_enable_denied();
+    test_enable_e2_home_ok();
     test_enable_bad_status();
     test_tx_timeout();
     test_bad_frame();
