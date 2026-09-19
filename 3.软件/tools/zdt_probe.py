@@ -39,17 +39,17 @@ CONF_STATE = {"conf": (0x42, 0x6C), "state": (0x43, 0x7A)}
 
 # 缩放因子: 名称 -> (字节数, 除数, 单位, 载荷首字节是否为符号位)
 # 响应结构(台架实测确认): Data = [功能码回显, 载荷…, 0x6B尾字节]
-# vbus 已用实测校准(/1000 mV), 其余待与官方上位机对照
+# 缩放/字节序已与 X57 说明书 Rev1.0 §7.2.2 全部示例逐条核对(2026-09-19)
 DECODE = {
-    "vbus": (2, 1000, "V", False),   # 实测 5C17 = 23575 mV = 23.58V ✓
-    "cbus": (2, 1, "mA", False),
-    "cpha": (2, 1, "mA", False),
-    "vel": (2, 10, "RPM", False),
-    "perr": (2, 10, "°", False),
+    "vbus": (2, 1000, "V", False),   # 实测 5C17 = 23575 mV = 23.58V; 说明书 5C6A = 23658mV ✓
+    "cbus": (2, 1, "mA", False),     # 说明书: 0x0080 = 128mA ✓
+    "cpha": (2, 1, "mA", False),     # 说明书: 0x0273 = 627mA ✓
+    "vel": (2, 10, "RPM", True),     # 说明书: 01 4E20 = -2000.0RPM (符号字节 + u16 BE)
+    "perr": (4, 100, "°", True),     # 说明书: 01 00000008 = -0.08° (符号字节 + u32 BE, ÷100)
     "tpos": (4, 10, "°", True),      # 位置类: 符号字节 + u32 BE (°×10)
     "opos": (4, 10, "°", True),
     "cpos": (4, 10, "°", True),
-    "temp": (1, 1, "℃", False),
+    "temp": (1, 1, "℃", True),      # 说明书: 00 21 = +33℃ (符号字节 + u8)
 }
 
 
@@ -95,10 +95,11 @@ def bus_status_text(bus):
 
 
 def encode_cmd(addr, func, params=b""):
-    """按协议分包: ExtId=(addr<<8)|pack, Data=[func]+参数(每帧最多7字节)"""
-    payload = bytes([func]) + bytes(params)
+    """按协议分包: ExtId=(addr<<8)|pack, Data=[func]+参数(每帧最多7字节)
+    参数末尾自动补 0x6B 校验尾字节(官方 can_SendCmd 每条命令都带, 实测必须)"""
+    payload = bytes([func]) + bytes(params) + b"\x6B"
     frames = []
-    for pack in range(0, (len(payload) + 6) // 7):
+    for pack in range(0, (len(payload) + 5) // 7):  # 帧数 = ceil((len-1)/7)
         chunk = payload[1 + pack * 7: 1 + (pack + 1) * 7]
         frames.append(can.Message(
             arbitration_id=(addr << 8) | pack,
@@ -153,9 +154,8 @@ def fmt_resp(name, raw):
 def cmd_read(args, bus):
     for name in (args.regs or ["ver"]):
         if name in READ_REGS:
-            # 读命令 = [功能码, 0x6B] 两字节, 0x6B 为校验字节
-            # (依据: 2.资料/ZDT CAN通讯指令.xmt 中读命令帧格式)
-            raw = txrx(bus, args.addr, READ_REGS[name], b"\x6B")
+            # 读命令 = [功能码, 0x6B] 两字节(0x6B 由 encode_cmd 自动补)
+            raw = txrx(bus, args.addr, READ_REGS[name])
             print(f"#{args.addr} {name}(0x{READ_REGS[name]:02X}): {fmt_resp(name, raw)}")
         elif name in CONF_STATE:
             f1, f2 = CONF_STATE[name]
@@ -165,9 +165,27 @@ def cmd_read(args, bus):
             print(f"未知寄存器: {name} (可用: {sorted(set(READ_REGS)|set(CONF_STATE))})")
 
 
+def status_text(raw):
+    """写命令响应: Data=[功能码回显, 状态, 0x6B]; 02=正确, E2=条件不满足, 00/EE=命令错误(说明书)"""
+    if raw is None:
+        return "无响应(超时)"
+    if len(raw) >= 2:
+        s = raw[1]
+        if s == 0x02:
+            return "OK"
+        if s == 0xE2:
+            return "条件不满足(如未使能/堵转保护)"
+        if s in (0x00, 0xEE):
+            return "命令错误"
+        return f"状态 0x{s:02X}(未知)"
+    return " ".join(f"{b:02X}" for b in raw)
+
+
 def cmd_enable(args, bus):
-    txrx(bus, args.addr, 0xF3, bytes([0 if args.off else 1, 0]))
-    print(f"#{args.addr} 已{'关闭' if args.off else '使能'}电机")
+    # 台架实测(2026-09-19)+说明书: 使能 F3 AB 01 00 6B / 失能 F3 AB 00 00 6B
+    # 0xAB 是辅助码(Data[1]), 不能省; 0x6B 由 encode_cmd 自动补
+    raw = txrx(bus, args.addr, 0xF3, bytes([0xAB, 0 if args.off else 1, 0]))
+    print(f"#{args.addr} 已{'关闭' if args.off else '使能'}电机 ({status_text(raw)})")
 
 
 def cmd_stop(args, bus):
@@ -220,6 +238,8 @@ def cmd_simple(args, bus):
     commands = {
         "clear": (0x0A, b"\x6D"),       # 当前位置清零
         "unclog": (0x0E, b"\x52"),      # 解除堵转保护
+        "calib": (0x06, b"\x45"),       # 触发编码器校准(说明书)
+        "factory": (0x0F, b"\x5F"),     # 恢复出厂设置(危险: 清空全部参数)
         "sync": (0xFF, b"\x66"),        # 多机同步触发
         "home-set": (0x93, b"\x88\x01"),  # 设单圈零点(存储)
         "home-abort": (0x9C, b"\x48"),  # 强制退出回零
@@ -232,7 +252,7 @@ def cmd_simple(args, bus):
 def cmd_scan(args, bus):
     found = []
     for addr in range(1, 33):
-        raw = txrx(bus, addr, 0x1F, b"\x6B", timeout=0.05)
+        raw = txrx(bus, addr, 0x1F, timeout=0.05)
         if raw:
             found.append((addr, raw))
             print(f"发现电机 #{addr}: {fmt_resp('ver', raw)}")
@@ -287,7 +307,7 @@ def cmd_monitor(args, bus):
         while True:
             t = time.strftime("%H:%M:%S")
             for name, label in regs:
-                raw = txrx(bus, args.addr, READ_REGS[name], b"\x6B")
+                raw = txrx(bus, args.addr, READ_REGS[name])
                 if raw is None:
                     print(f"{t} #{args.addr} {name}: 无响应")
                     continue
@@ -376,7 +396,7 @@ def main():
 
     p = sub.add_parser("simple", help="简单命令")
     p.add_argument("addr", type=int)
-    p.add_argument("simple", choices=["clear", "unclog", "sync", "home-set", "home-abort"])
+    p.add_argument("simple", choices=["clear", "unclog", "calib", "factory", "sync", "home-set", "home-abort"])
     p.set_defaults(fn=cmd_simple)
 
     p = sub.add_parser("monitor", help="轮询监视并可选写 CSV")
